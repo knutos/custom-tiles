@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Geocaching Map – Custom Tile Layers
 // @namespace    https://geocaching.com/userscripts/custom-tiles
-// @version      1.56.142
+// @version      1.56.146
 // @description:no  Egne kartlag (XYZ/TMS/WMS/WMTS), stedssøk, koordinater, måling og 161 m-sirkler på geocaching.com-kartene
 // @description  Any XYZ/TMS/WMS/WMTS layer on the geocaching.com maps (/map and /play/map), with a layer editor (URL auto-detect, capabilities browser, live preview, import/export) plus place/address search, coordinate, measuring and 161 m tools
 // @match        https://www.geocaching.com/map/*
@@ -87,6 +87,14 @@
     { id: 'kv-raster', name: 'Kartverket Toporaster', type: 'base',
       url: 'https://cache.kartverket.no/v1/wmts/1.0.0/toporaster/default/webmercator/{z}/{y}/{x}.png',
       maxNativeZoom: 18, attribution: '© Kartverket' },
+    // The new topographic service behind norgeskart.no (MapProxy: matrices named '00'..'18').
+    ...[['kv-std', 'Kartverket Standard (ny)', 'Kartverket Standard (new)', 'norgeskart_standard'],
+        ['kv-gray', 'Kartverket Gråtone (ny)', 'Kartverket Grey (new)', 'norgeskart_gray'],
+        ['kv-simple', 'Kartverket Forenklet (beta)', 'Kartverket Simplified (beta)', 'norgeskart_forenklet']].map(([id, no, en, ly]) => ({
+      id, name_no: no, name: en, type: 'base', kind: 'wmts',
+      url: `https://kart.api.kartverket.no/wmts/1.0.0/${ly}/default/webmercator/{TileMatrix}/{y}/{x}.png`,
+      matrixIds: Object.fromEntries(Array.from({ length: 19 }, (_, z) => [z, String(z).padStart(2, '0')])),
+      maxNativeZoom: 18, attribution: '© Kartverket' })),
     { id: 'otm', name: 'OpenTopoMap', type: 'base',
       url: 'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', subdomains: 'abc',
       maxNativeZoom: 17, attribution: '© OpenStreetMap contributors, SRTM | © OpenTopoMap (CC-BY-SA)' },
@@ -7278,7 +7286,15 @@
         }));
         airDash();
         tuckRouteLine();
-      } else if (lls.length > 1) { const pl = L.polyline(lls, Object.assign(routeLineOpts(), { opacity: 1 - routeAlpha / 100 })); pl.__calcLine = true; routeLayer.addLayer(pl); tuckRouteLine(); }
+      } else if (lls.length > 1) {
+        // one line per leg, each drawn from the same end whichever way it goes (there and back on the same line
+        // would otherwise fill each other's gaps and look solid)
+        for (let k = 1; k < lls.length; k++) {
+          const ab = airPts([[lls[k - 1].lat, lls[k - 1].lng], [lls[k].lat, lls[k].lng]]);
+          const pl = L.polyline(ab, Object.assign(routeLineOpts(), { opacity: 1 - routeAlpha / 100 })); pl.__calcLine = true; routeLayer.addLayer(pl);
+        }
+        tuckRouteLine();
+      }
       // Each number sits as close to its stop's icon as it can without touching anything: the icon itself,
       // the cache's ♥ (above), D/T (below) and FTF badge (right) as far as they are shown, the icons of
       // caches nearby and the route's lines. Tried on rings around the stop, nearest first.
@@ -8076,12 +8092,15 @@ ${calcTrk(stamp)}</gpx>
     // How much of the straight line from a to b is on water, in metres (the first and last 10 m left out: a
     // geocache may be right at the shore). A point is water when it and its neighbours 2 px away have the
     // water's colour – so the hatching of a bog, a stream or a name in blue does not count.
-    async function wetM(a, b, step = 8) {
+    async function wetM(a, b, step = 5) {
       if (waterOff) return { wet: 0, built: 0 };
       const d = distM(a, b);
       if (d < 25) return { wet: 0, built: 0 };
       const src = waterSrc(a), pts = [];
-      for (let x = 10; x <= d - 10; x += step) { const t = x / d; pts.push(merc(a.lat + (b.lat - a.lat) * t, a.lng + (b.lng - a.lng) * t)); }
+      // evenly from 10 m in to 10 m short, so the same points are read whichever way the line goes
+      const nS = Math.max(1, Math.round((d - 20) / step) + 1), stepM = nS > 1 ? (d - 20) / (nS - 1) : 0;
+      for (let k = 0; k < nS; k++) { const t = (10 + k * stepM) / d; pts.push(merc(a.lat + (b.lat - a.lat) * t, a.lng + (b.lng - a.lng) * t)); }
+      step = stepM || step;
       const tiles = new Map(), keys = new Set();
       pts.forEach(p => [[0, 0], [2, 0], [-2, 0], [0, 2], [0, -2]].forEach(([dx, dy]) => keys.add(`${Math.floor((p.x + dx) / 256)},${Math.floor((p.y + dy) / 256)}`)));
       await Promise.all([...keys].map(async k => { const [tx, ty] = k.split(',').map(Number); tiles.set(k, await waterTile(src, tx, ty)); }));
@@ -8104,8 +8123,28 @@ ${calcTrk(stamp)}</gpx>
       });
       return { wet, built };
     }
+    // Console: for each straight bit of the calculated route, how much is counted as water and built-up, and
+    // the map colours along it (most common first) – to tune the colour rules. No names or codes.
+    window.gcctAirDebug = async () => {
+      if (!routeCalc) return 'No calculated route';
+      const out = [];
+      for (const l of routeCalc.legs) for (const sg of l.segs) {
+        if (sg.m !== 'air') continue;
+        const a = L.latLng(sg.pts[0][0], sg.pts[0][1]), b = L.latLng(sg.pts[sg.pts.length - 1][0], sg.pts[sg.pts.length - 1][1]);
+        const w = await wetM(a, b), src = waterSrc(a), d = distM(a, b), hist = {};
+        for (let x = 10; x <= d - 10; x += 8) {
+          const t = x / d, p = merc(a.lat + (b.lat - a.lat) * t, a.lng + (b.lng - a.lng) * t), tx = Math.floor(p.x / 256), ty = Math.floor(p.y / 256);
+          const dt = await waterTile(src, tx, ty); if (!dt) continue;
+          const i = ((Math.floor(p.y) - ty * 256) * 256 + (Math.floor(p.x) - tx * 256)) * 4, k = `${dt[i]},${dt[i + 1]},${dt[i + 2]}${src.built(dt[i], dt[i + 1], dt[i + 2]) ? ' B' : ''}${src.water(dt[i], dt[i + 1], dt[i + 2]) ? ' W' : ''}`;
+          hist[k] = (hist[k] || 0) + 1;
+        }
+        out.push({ m: Math.round(d), wet: w.wet, built: w.built, colours: Object.entries(hist).sort((x, y) => y[1] - x[1]).slice(0, 12) });
+      }
+      console.log(JSON.stringify(out, null, 1)); return out;
+    };
     // A straight line goes neither across water nor through built-up areas or farmland (walk the streets and roads).
-    const dry = async (a, b, step) => { const w = await wetM(a, b, step); return w.wet <= 20 && w.built <= Math.max(16, step || 8); };
+    // (a few metres of built-up colour are allowed: the edge of the road or yard the line starts from)
+    const dry = async (a, b, step) => { const w = await wetM(a, b, step); return w.wet <= 20 && w.built <= Math.max(10, (step || 5) * 1.5); };
     // A walk takes the same way there and back: both directions are worked out and the quicker one is used
     // for both (the services can pick different ways each direction – where the path is joined, a straight
     // bit, which side of a loop). Kept, so the way back comes from memory.
@@ -8446,7 +8485,7 @@ ${calcTrk(stamp)}</gpx>
     // A stop whose own pin is gone (removed, or all drawings cleared) but with a pin now on the very same spot is
     // taken to be that pin: it gets the name, and the pin's key so later renames find it straight away.
     // Console: the pin stops of the route and the pins on the map (names, keys, spots) – to see why a name differs.
-    window.gcctRouteDebug = () => {
+    window.gcctPinDebug = () => {
       const out = { stops: route.filter(r => r.kind === 'pin').map(r => ({ key: r.key, name: r.name, lat: r.lat, lng: r.lng })),
         pins: pinRecs.map(p => ({ key: 'p:' + p.id, name: p.name, lat: p.lat, lng: p.lng })),
         markers: pins.filter(m => tools.hasLayer(m)).map(m => ({ key: m.__pin ? 'p:' + m.__pin.id : null, name: m.__pin ? m.__pin.name : null, sameRec: m.__pin ? pinRecs.includes(m.__pin) : null })) };
@@ -9604,7 +9643,7 @@ ${calcTrk(stamp)}</gpx>
             lines += `<polyline points="${(sg.m === 'air' ? airPts(sg.pts) : sg.pts).map(q => XY(q[0], q[1]).join(',')).join(' ')}" fill="none" stroke="${st.color}" stroke-width="4" stroke-linejoin="round" stroke-linecap="${sg.m === 'air' ? 'butt' : 'round'}"${sg.m === 'air' ? ' stroke-dasharray="9 6"' : ''}/>`;
           }));
         } else if (stops.length > 1) {
-          lines = `<polyline points="${stops.map(r => XY(r.lat, r.lng).join(',')).join(' ')}" fill="none" stroke="#8250df" stroke-width="3" stroke-dasharray="8 6"/>`;
+          lines = stops.slice(1).map((r, i) => airPts([[stops[i].lat, stops[i].lng], [r.lat, r.lng]])).map(ab => `<polyline points="${ab.map(q => XY(q[0], q[1]).join(',')).join(' ')}" fill="none" stroke="#8250df" stroke-width="3" stroke-dasharray="8 6"/>`).join('');
         }
         let marks = '';
         if (cOn) {
