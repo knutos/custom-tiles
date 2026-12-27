@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Geocaching Map – Custom Tile Layers
 // @namespace    https://geocaching.com/userscripts/custom-tiles
-// @version      1.56.146
+// @version      1.56.154
 // @description:no  Egne kartlag (XYZ/TMS/WMS/WMTS), stedssøk, koordinater, måling og 161 m-sirkler på geocaching.com-kartene
 // @description  Any XYZ/TMS/WMS/WMTS layer on the geocaching.com maps (/map and /play/map), with a layer editor (URL auto-detect, capabilities browser, live preview, import/export) plus place/address search, coordinate, measuring and 161 m tools
 // @match        https://www.geocaching.com/map/*
@@ -264,12 +264,12 @@
     "By car from the start as far as the car may go towards each geocache – closed roads, gates, tracks and ski trails stop it – then on foot, the last bit in a straight line, and back to the car. From OpenStreetMap.": "Med bil fra start så langt bilen kan mot hver cache – stengte veger, bommer, traktorveger og skiløyper stopper den – så til fots, det siste stykket i luftlinje, og tilbake til bilen. Fra OpenStreetMap.",
     "Accepted": "Godtatt",
     "See-through": "Gjennomsiktig",
-    "of it {d} straight across": "av det {d} rett på i terrenget",
+    "of it {d} through the terrain": "av det {d} beste vei gjennom terrenget",
     "to": "til",
     "Order": "Rekkefølge",
     "By car and bike": "Med bil og sykkel",
     "By car as far as the car may go, then by bike as far as a bike may go, the rest on foot – and back by bike to the car. From OpenStreetMap.": "Med bil så langt bilen kan kjøre, så med sykkel så langt sykkelen kan sykles, resten til fots – og tilbake med sykkel til bilen. Fra OpenStreetMap.",
-    "Straight across the terrain up to": "Rett på i terrenget inntil",
+    "Best way through the terrain up to": "Beste vei gjennom terrenget inntil",
     "never": "aldri",
     "Suggest a shorter order of the stops": "Foreslå en kortere rekkefølge på stoppene",
     "road check": "vegsjekk",
@@ -396,7 +396,7 @@
     "Could not make the page: {e}": "Kunne ikke lage siden: {e}",
     "Stops": "Stopp",
     "Made {d} with Geocaching Map – Custom Tile Layers.": "Laget {d} med Geocaching Map – Custom Tile Layers.",
-    "straight across the terrain": "rett på i terrenget",
+    "through the terrain": "beste vei gjennom terrenget",
     "Take the route with you": "Ta med ruta",
     "On your GPS": "På GPS'en",
     "a GPX file": "en GPX-fil",
@@ -408,6 +408,12 @@
     "Name of the list": "Navn på listen",
     "Title of the printout": "Tittel på utskriften",
     "Title": "Tittel",
+    "Finding the way through the terrain … {i} of {n}": "Finner veien gjennom terrenget … {i} av {n}",
+    "terrain": "terreng",
+    "Pace on foot": "Tempo til fots",
+    "High": "Høyt",
+    "Middle": "Middels",
+    "Low": "Lavt",
     "The route": "Ruta",
     "You have a route with {n} stops. Shall it be forgotten too?": "Du har en rute med {n} stopp. Skal den også glemmes?",
     "Clear all, the route too": "Fjern alt, også ruta",
@@ -7226,7 +7232,7 @@
     // short line would otherwise be one dash – solid.
     // A straight bit is drawn from the same end whichever way it is walked: there and back on the same line,
     // the dashes then lie on top of each other instead of filling each other's gaps (it looked solid).
-    const airPts = pts => (pts.length === 2 && (pts[0][0] > pts[1][0] || (pts[0][0] === pts[1][0] && pts[0][1] > pts[1][1])) ? [pts[1], pts[0]] : pts);
+    const airPts = pts => { const f = pts[0], l = pts[pts.length - 1]; return (f[0] > l[0] || (f[0] === l[0] && f[1] > l[1])) ? pts.slice().reverse() : pts; };
     function airDash() {
       try {
         routeLayer.eachLayer(pl => {
@@ -8056,9 +8062,15 @@ ${calcTrk(stamp)}</gpx>
     // off the path you walk at about 1.8 km/h, on it about 5 km/h, so the path has to be close to three times
     // as long before going straight across pays.
     const ACROSS = 0.5;                       // m/s off the path
-    const ACROSS_CHOICES = [0, 100, 250, 500, 1000, 2000];
-    let acrossMax = 1000;
-    try { const v = localStorage.getItem('gcct.routeAcross'); if (v != null && ACROSS_CHOICES.includes(+v)) acrossMax = +v; } catch (e) { /* ignore */ }
+    const ACROSS_CHOICES = [0, 100, 250, 500, 1000, 2000, 3000, 5000];
+    let acrossMax = 3000;                     // (the way through the terrain is worked out properly now, so far is fine)
+    try {
+      const v = localStorage.getItem('gcct.routeAcross');
+      // 1 km was the old default, kept by many without choosing it: it now means the new default (once)
+      if (v === '1000' && !localStorage.getItem('gcct.routeAcross2')) { localStorage.setItem('gcct.routeAcross', '3000'); localStorage.setItem('gcct.routeAcross2', '1'); }
+      else if (v != null && ACROSS_CHOICES.includes(+v)) acrossMax = +v;
+      localStorage.setItem('gcct.routeAcross2', '1');
+    } catch (e) { /* ignore */ }
     const acrossOk = (dd, viaPathM) => dd > 2 && dd <= acrossMax && viaPathM / 1.39 > dd / ACROSS;
     // A straight line never goes across water – that would need a boat. Water is read from the map itself:
     // the even light blue of lakes and rivers in Kartverket's topographic map (Norway) or OpenStreetMap's map
@@ -8142,6 +8154,237 @@ ${calcTrk(stamp)}</gpx>
       }
       console.log(JSON.stringify(out, null, 1)); return out;
     };
+    // --- The terrain: Kartverket's terrain model and walking times by the slope -------------------------
+    // Walking time: Naismith's rule with Langmuir's corrections (as in the author's own terrain app), times the
+    // pace chosen (high 1, middle 1.33 – the median of some 2000 walks on ut.no – low 1.67). Off the path it
+    // takes about twice as long again (rough ground). Heights: the national terrain model (NHM DTM, WCS) for the
+    // best way across the terrain; Kartverket's point heights along the paths.
+    const PACES = [1, 1.33, 1.67];
+    let routePace = 1.33;
+    try { const v = +localStorage.getItem('gcct.routePace'); if (PACES.includes(v)) routePace = v; } catch (e) { /* ignore */ }
+    const OFF_TERRAIN = 1.5;                       // off the path: half as long again (heather, bog, scrub)
+    const naismith = (d, dz) => {          // seconds for d m on the level and dz m up (+) or down (−), high pace
+      let t = d / 1.25;
+      if (dz > 0) t += dz * 6;
+      else if (dz < 0 && d > 0) { const deg = Math.atan(-dz / d) * 180 / Math.PI; if (deg > 12) t += -dz * 2; else if (deg >= 5) t -= -dz * 2; }
+      return Math.max(t, 0.75 * d / 1.25);
+    };
+    const inNorwayLL = p => p.lat > 57.8 && p.lat < 71.3 && p.lng > 4.2 && p.lng < 31.2;
+    // An uncompressed 32-bit float GeoTIFF (stripped or tiled), as the WCS gives it: width, height, values
+    // row by row from the north-west corner.
+    function readTiff(buf) {
+      const v = new DataView(buf), le = v.getUint16(0) === 0x4949;
+      const u16 = o => v.getUint16(o, le), u32 = o => v.getUint32(o, le), ifd = u32(4), n = u16(ifd), tag = {};
+      for (let i = 0; i < n; i++) {
+        const e = ifd + 2 + i * 12, t = u16(e), ty = u16(e + 2), c = u32(e + 4), sz = ty === 3 ? 2 : 4, at = c * sz > 4 ? u32(e + 8) : e + 8;
+        const vals = []; for (let k = 0; k < c && k < 100000; k++) vals.push(ty === 3 ? u16(at + k * 2) : u32(at + k * 4));
+        tag[t] = vals;
+      }
+      const W = tag[256][0], H = tag[257][0];
+      if ((tag[259] && tag[259][0] !== 1) || (tag[258] && tag[258][0] !== 32) || (tag[339] && tag[339][0] !== 3)) throw new Error('tiff format');
+      const z = new Float32Array(W * H), f = o => v.getFloat32(o, le);
+      if (tag[322]) {
+        const tw = tag[322][0], th = tag[323][0], off = tag[324], across = Math.ceil(W / tw);
+        off.forEach((o, k) => {
+          const x0 = (k % across) * tw, y0 = Math.floor(k / across) * th;
+          for (let y = 0; y < th && y0 + y < H; y++) for (let x = 0; x < tw && x0 + x < W; x++) z[(y0 + y) * W + x0 + x] = f(o + (y * tw + x) * 4);
+        });
+      } else {
+        const rps = tag[278] ? tag[278][0] : H, off = tag[273];
+        off.forEach((o, k) => { for (let y = 0; y < rps && k * rps + y < H; y++) for (let x = 0; x < W; x++) z[(k * rps + y) * W + x] = f(o + (y * W + x) * 4); });
+      }
+      return { W, H, z };
+    }
+    async function dtmGrid(s, w, n, e, cols, rows) {
+      const u = `https://wcs.geonorge.no/skwms1/wcs.hoyde-dtm-nhm-25833?service=WCS&version=1.0.0&request=GetCoverage&coverage=nhm_dtm_topo_25833&crs=EPSG:4326&response_crs=EPSG:4326&bbox=${w.toFixed(6)},${s.toFixed(6)},${e.toFixed(6)},${n.toFixed(6)}&width=${cols}&height=${rows}&format=GeoTIFF`;
+      const r = await fetch(u);
+      if (!r.ok) throw new Error('dtm ' + r.status);
+      const g = readTiff(await r.arrayBuffer());
+      if (g.W !== cols || g.H !== rows) throw new Error('dtm size');
+      return g.z;
+    }
+    // Point heights (Kartverket, 50 at a time; a few requests at once).
+    async function ptHeights(pts) {
+      const z = new Array(pts.length).fill(null), jobs = [];
+      for (let a = 0; a < pts.length; a += 50) jobs.push(a);
+      let next = 0;
+      const worker = async () => {
+        while (next < jobs.length) {
+          const a = jobs[next++], ids = []; for (let i = a; i < Math.min(a + 50, pts.length); i++) if (inNorwayLL(pts[i])) ids.push(i);
+          if (!ids.length) continue;
+          try {
+            const j = await getJSON(`${GN}/hoydedata/v1/punkt?koordsys=4258&geojson=false&punkter=${encodeURIComponent(JSON.stringify(ids.map(i => [+pts[i].lng.toFixed(6), +pts[i].lat.toFixed(6)])))}`);
+            (j.punkter || []).forEach((p, k) => { if (p && isFinite(p.z) && p.z > -500 && (p.datakilde || p.z !== 0)) z[ids[k]] = +p.z; });
+          } catch (e) { /* no heights: level ground is assumed there */ }
+        }
+      };
+      await Promise.all([worker(), worker(), worker()]);
+      return z;
+    }
+    // The quickest way on foot straight across the terrain from a to b: A* in 16 directions over the terrain
+    // model, in cells of 8–30 m. Closed: steeper than 30° (and one cell round it), water, built-up areas and
+    // farmland (as the straight line); a steep side slope costs extra (4 % a degree over 15°). The way may be
+    // at most 2.5 times the straight line. Null when it can't be worked out – the straight line is kept then.
+    const terrainMemo = new Map();
+    function terrainWay(a, b) {
+      const k = p => `${(+p.lat).toFixed(6)},${(+p.lng).toFixed(6)}`, ka = k(a), kb = k(b), lo = ka < kb ? a : b, hi = ka < kb ? b : a, key = (ka < kb ? ka + '|' + kb : kb + '|' + ka) + '|' + waterOff;
+      let job = terrainMemo.get(key);
+      if (!job) { job = terrainWay1(lo, hi).catch(err => { routeDebug.push({ terrainErr: String(err && err.message || err) }); return null; }); terrainMemo.set(key, job); }
+      return job.then(w => (!w ? null : k(a) === (ka < kb ? ka : kb) ? w : Object.assign({}, w, { pts: w.pts.slice().reverse(), z: w.z.slice().reverse() })));
+    }
+    async function terrainWay1(a, b) {
+      const dd = distM(a, b);
+      if (dd < 40 || !inNorwayLL(a) || !inNorwayLL(b)) return null;
+      const t0 = Date.now(), mLat = 111320, mLng = 111320 * Math.cos((a.lat + b.lat) / 2 * Math.PI / 180);
+      const pad = Math.max(60, dd * 0.35);
+      const s = Math.min(a.lat, b.lat) - pad / mLat, n = Math.max(a.lat, b.lat) + pad / mLat, w = Math.min(a.lng, b.lng) - pad / mLng, e = Math.max(a.lng, b.lng) + pad / mLng;
+      const hM = (n - s) * mLat, wM = (e - w) * mLng, c = Math.min(30, Math.max(8, Math.sqrt(hM * wM / 90000)));
+      const cols = Math.max(8, Math.round(wM / c)), rows = Math.max(8, Math.round(hM / c)), cx = wM / cols, cy = hM / rows;
+      const Z = await dtmGrid(s, w, n, e, cols, rows), N = cols * rows;
+      const latOf = j => n - (j + 0.5) * (n - s) / rows, lngOf = i => w + (i + 0.5) * (e - w) / cols;
+      const cellOf = p => [Math.min(cols - 1, Math.max(0, Math.floor((p.lng - w) / (e - w) * cols))), Math.min(rows - 1, Math.max(0, Math.floor((n - p.lat) / (n - s) * rows)))];
+      // slope of each cell (degrees), from its neighbours
+      const slope = new Float32Array(N), block = new Uint8Array(N);
+      let bad = 0;
+      for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
+        const id = j * cols + i, z0 = Z[id];
+        if (!(z0 > -500 && z0 < 9000)) { block[id] = 1; bad++; continue; }
+        const zx = (Z[j * cols + Math.min(cols - 1, i + 1)] - Z[j * cols + Math.max(0, i - 1)]) / (cx * ((i > 0 && i < cols - 1) ? 2 : 1));
+        const zy = (Z[Math.min(rows - 1, j + 1) * cols + i] - Z[Math.max(0, j - 1) * cols + i]) / (cy * ((j > 0 && j < rows - 1) ? 2 : 1));
+        slope[id] = Math.atan(Math.hypot(zx, zy)) * 180 / Math.PI;
+      }
+      if (bad > N * 0.2) return null;                  // much outside the model (sea, abroad)
+      const steep = new Uint8Array(N);
+      for (let id = 0; id < N; id++) if (slope[id] > 30) steep[id] = 1;
+      for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) if (steep[j * cols + i]) {
+        for (let y = Math.max(0, j - 1); y <= Math.min(rows - 1, j + 1); y++) for (let x = Math.max(0, i - 1); x <= Math.min(cols - 1, i + 1); x++) block[y * cols + x] = 1;
+      }
+      // water and built-up from the map colours (as the straight line is checked)
+      if (!waterOff) {
+        const src = waterSrc(a), keys = new Set(), P = new Array(N);
+        for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) { const p = merc(latOf(j), lngOf(i)); P[j * cols + i] = p; [[0, 0], [2, 0], [-2, 0], [0, 2], [0, -2]].forEach(([dx, dy]) => keys.add(`${Math.floor((p.x + dx) / 256)},${Math.floor((p.y + dy) / 256)}`)); }
+        const tiles = new Map();
+        await Promise.all([...keys].map(async kk => { const [tx, ty] = kk.split(',').map(Number); tiles.set(kk, await waterTile(src, tx, ty)); }));
+        const px = (x, y, f) => { const tx = Math.floor(x / 256), ty = Math.floor(y / 256), dt = tiles.get(`${tx},${ty}`); if (!dt) return false; const q = ((Math.floor(y) - ty * 256) * 256 + (Math.floor(x) - tx * 256)) * 4; return f(dt[q], dt[q + 1], dt[q + 2]); };
+        const W5 = (x, y) => [[0, 0], [2, 0], [-2, 0], [0, 2], [0, -2]].every(([dx, dy]) => px(x + dx, y + dy, src.water));   // as the straight line: the blue lines of a bog are not water
+        for (let id = 0; id < N; id++) {
+          const p = P[id];
+          if (W5(p.x, p.y) || px(p.x, p.y, src.built)) block[id] = 1;
+        }
+      }
+      const [ia, ja] = cellOf(a), [ib, jb] = cellOf(b), A0 = ja * cols + ia, B0 = jb * cols + ib;
+      // the ends are where they are: open a little round them (a cache on a steep spot, a car park in town)
+      [[ia, ja], [ib, jb]].forEach(([i0, j0]) => { for (let y = Math.max(0, j0 - 2); y <= Math.min(rows - 1, j0 + 2); y++) for (let x = Math.max(0, i0 - 2); x <= Math.min(cols - 1, i0 + 2); x++) block[y * cols + x] = 0; });
+      const MOVES = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1], [2, 1], [2, -1], [-2, 1], [-2, -1], [1, 2], [1, -2], [-1, 2], [-1, -2]];
+      const g = new Float64Array(N).fill(Infinity), from = new Int32Array(N).fill(-1), done = new Uint8Array(N);
+      const hMin = 0.75 / 1.25 * OFF_TERRAIN;            // seconds a metre, at the very least
+      const hOf = id => Math.hypot(((id % cols) - ib) * cx, (Math.floor(id / cols) - jb) * cy) * hMin;
+      // binary heap of [f, id]
+      const hf = [], hi = [];
+      const push = (f, id) => { let k = hf.length; hf.push(f); hi.push(id); while (k > 0) { const p = (k - 1) >> 1; if (hf[p] <= hf[k]) break; [hf[p], hf[k]] = [hf[k], hf[p]]; [hi[p], hi[k]] = [hi[k], hi[p]]; k = p; } };
+      const pop = () => { const id = hi[0], lf = hf.pop(), li = hi.pop(); if (hf.length) { hf[0] = lf; hi[0] = li; let k = 0; for (;;) { const l = 2 * k + 1, r = l + 1; let m = k; if (l < hf.length && hf[l] < hf[m]) m = l; if (r < hf.length && hf[r] < hf[m]) m = r; if (m === k) break; [hf[m], hf[k]] = [hf[k], hf[m]]; [hi[m], hi[k]] = [hi[k], hi[m]]; k = m; } } return id; };
+      g[A0] = 0; push(hOf(A0), A0);
+      let found = false, steps = 0;
+      while (hf.length) {
+        const id = pop();
+        if (done[id]) continue;
+        done[id] = 1;
+        if (id === B0) { found = true; break; }
+        if (++steps > 400000) break;
+        const i = id % cols, j = Math.floor(id / cols);
+        for (const [dx, dy] of MOVES) {
+          const x = i + dx, y = j + dy;
+          if (x < 0 || y < 0 || x >= cols || y >= rows) continue;
+          const nid = y * cols + x;
+          if (block[nid] || done[nid]) continue;
+          // a knight's move passes two cells on the way: both must be open
+          if (Math.abs(dx) + Math.abs(dy) === 3) {
+            const c1 = (j + Math.sign(dy) * (Math.abs(dy) === 2 ? 1 : 0)) * cols + i + Math.sign(dx) * (Math.abs(dx) === 2 ? 1 : 0);
+            const c2 = (j + Math.sign(dy)) * cols + i + Math.sign(dx);
+            if (block[c1] || block[c2]) continue;
+          }
+          const dist = Math.hypot(dx * cx, dy * cy), sl = slope[nid];
+          const side = sl > 15 ? 1 + 0.04 * (sl - 15) : 1;
+          const cost = naismith(dist, Z[nid] - Z[id]) * OFF_TERRAIN * side;
+          if (g[id] + cost < g[nid]) { g[nid] = g[id] + cost; from[nid] = id; push(g[nid] + hOf(nid), nid); }
+        }
+      }
+      if (!found) { routeDebug.push({ terrain: 'no way', m: Math.round(dd), cells: [cols, rows] }); return null; }
+      const cellsPath = []; for (let id = B0; id !== -1; id = from[id]) cellsPath.push(id);
+      cellsPath.reverse();
+      // the cell centres, with the real ends, thinned out where the way runs straight
+      const raw = cellsPath.map(id => [latOf(Math.floor(id / cols)), lngOf(id % cols), Z[id]]);
+      raw[0] = [a.lat, a.lng, raw[0][2]]; raw[raw.length - 1] = [b.lat, b.lng, raw[raw.length - 1][2]];
+      const keep = new Uint8Array(raw.length); keep[0] = keep[raw.length - 1] = 1;
+      const tol = Math.min(cx, cy) * 0.6, xyOf = q => [(q[1] - w) * mLng, (q[0] - s) * mLat];
+      const dp = (i0, i1) => {
+        if (i1 <= i0 + 1) return;
+        const [x0, y0] = xyOf(raw[i0]), [x1, y1] = xyOf(raw[i1]), L2 = Math.hypot(x1 - x0, y1 - y0) || 1;
+        let mx = -1, mi = -1;
+        for (let k = i0 + 1; k < i1; k++) { const [x, y] = xyOf(raw[k]), dv = Math.abs((x1 - x0) * (y0 - y) - (x0 - x) * (y1 - y0)) / L2; if (dv > mx) { mx = dv; mi = k; } }
+        if (mx > tol) { keep[mi] = 1; dp(i0, mi); dp(mi, i1); }
+      };
+      dp(0, raw.length - 1);
+      const pts = [], zs = [];
+      raw.forEach((q, k) => { if (keep[k]) { pts.push([q[0], q[1]]); zs.push(q[2]); } });
+      let d = 0; for (let k = 1; k < raw.length; k++) d += distM({ lat: raw[k - 1][0], lng: raw[k - 1][1] }, { lat: raw[k][0], lng: raw[k][1] });
+      if (d > dd * 2.5) { routeDebug.push({ terrain: 'too long', m: Math.round(dd), way: Math.round(d) }); return null; }
+      routeDebug.push({ terrain: Math.round(dd), way: Math.round(d), cell: Math.round(c), ms: Date.now() - t0 });
+      return { pts, z: zs, d, t: g[B0] };            // t: at high pace (the pace is put on afterwards)
+    }
+    // Walking time of a way along roads and paths (and straight bits off them), from heights every 40 m or so.
+    async function segsNaismith(segs) {
+      const samp = [], at = [];
+      segs.forEach((sg, si) => {
+        for (let p = 1; p < sg.pts.length; p++) {
+          const a = { lat: sg.pts[p - 1][0], lng: sg.pts[p - 1][1] }, b = { lat: sg.pts[p][0], lng: sg.pts[p][1] }, nS = Math.max(1, Math.ceil(distM(a, b) / 40));
+          for (let k = p === 1 ? 0 : 1; k <= nS; k++) { samp.push({ lat: a.lat + (b.lat - a.lat) * k / nS, lng: a.lng + (b.lng - a.lng) * k / nS }); at.push(si); }
+        }
+      });
+      const zs = samp.length ? await ptHeights(samp) : [];
+      let t = 0;
+      for (let i = 1; i < samp.length; i++) {
+        if (at[i] !== at[i - 1]) continue;
+        const dz = zs[i] != null && zs[i - 1] != null ? zs[i] - zs[i - 1] : 0;
+        t += naismith(distM(samp[i - 1], samp[i]), dz) * (segs[at[i]].m === 'air' ? OFF_TERRAIN : 1);
+      }
+      return t;
+    }
+    // After the route is worked out: the straight bits follow the terrain, and every bit on foot gets its time
+    // from the slope (heights along it).
+    async function terrainLegs(legs, progress) {
+      const air = [], foot = [];
+      legs.forEach(l => l.segs.forEach(sg => { if (sg.terrain) return; if (sg.m === 'air' && sg.d >= 40) air.push(sg); else if (sg.m === 'foot' || sg.m === 'air') foot.push(sg); }));
+      let k = 0;
+      const one = async sg => {
+        const a = { lat: sg.pts[0][0], lng: sg.pts[0][1] }, b = { lat: sg.pts[sg.pts.length - 1][0], lng: sg.pts[sg.pts.length - 1][1] };
+        const tw = await terrainWay(a, b);
+        if (progress) progress(++k, air.length);
+        if (tw) { sg.pts = tw.pts; sg.d = tw.d; sg.t = tw.t * routePace; sg.terrain = true; } else foot.push(sg);
+      };
+      const q = air.slice(); await Promise.all([0, 1].map(async () => { while (q.length) await one(q.shift()); }));
+      // heights along the rest: a point every 20 m or so
+      const samp = [], at = [];
+      foot.forEach((sg, si) => {
+        for (let p = 1; p < sg.pts.length; p++) {
+          const a = { lat: sg.pts[p - 1][0], lng: sg.pts[p - 1][1] }, b = { lat: sg.pts[p][0], lng: sg.pts[p][1] }, dd = distM(a, b), nS = Math.max(1, Math.ceil(dd / 20));
+          for (let s2 = p === 1 ? 0 : 1; s2 <= nS; s2++) { samp.push({ lat: a.lat + (b.lat - a.lat) * s2 / nS, lng: a.lng + (b.lng - a.lng) * s2 / nS }); at.push(si); }
+        }
+      });
+      const zs = samp.length ? await ptHeights(samp) : [];
+      foot.forEach((sg, si) => {
+        let t = 0, prev = null, pz = null;
+        samp.forEach((p, i) => {
+          if (at[i] !== si) return;
+          const z = zs[i];
+          if (prev) { const dd = distM(prev, p); t += naismith(dd, z != null && pz != null ? z - pz : 0); }
+          prev = p; if (z != null) pz = z;
+        });
+        if (t > 0 || sg.d < 1) sg.t = t * routePace * (sg.m === 'air' ? OFF_TERRAIN : 1);
+      });
+      legs.forEach(l => { l.d = 0; l.t = 0; l.by = {}; l.segs.forEach(sg => { l.d += sg.d; l.t += sg.t; l.by[sg.m] = (l.by[sg.m] || 0) + sg.d; }); });
+      return legs;
+    }
     // A straight line goes neither across water nor through built-up areas or farmland (walk the streets and roads).
     // (a few metres of built-up colour are allowed: the edge of the road or yard the line starts from)
     const dry = async (a, b, step) => { const w = await wetM(a, b, step); return w.wet <= 20 && w.built <= Math.max(10, (step || 5) * 1.5); };
@@ -8166,6 +8409,17 @@ ${calcTrk(stamp)}</gpx>
     }
     async function walk1(a, b) {
       const r = await along('foot', a, b), viaPath = r.segs.reduce((m, sg) => m + sg.d, 0), dd = distM(a, b);
+      // Through the terrain, when that is quicker than the way along roads and paths – decided by the real way
+      // through it (round the steep bits) and its time by the slope, against the path way at the same pace
+      // (on the level; off the path there twice as long).
+      if (dd > 40 && dd <= acrossMax) {
+        const tw = await terrainWay(a, b);
+        if (tw) {
+          const tPath = await segsNaismith(r.segs) * routePace, tT = tw.t * routePace;    // the path way with its ups and downs too
+          routeDebug.push({ terrainVsPath: [Math.round(tT), Math.round(tPath)] });
+          if (tT < tPath) return { segs: [{ m: 'air', pts: tw.pts, d: tw.d, t: tT, terrain: true }], end: b };
+        }
+      }
       if (acrossOk(dd, viaPath) && await dry(a, b)) return { segs: [{ m: 'air', pts: [[a.lat, a.lng], [b.lat, b.lng]], d: dd, t: dd / ACROSS }], end: b };
       // The "path" way may itself be mostly straight across: the nearest path can be far from both ends, so
       // the way goes far round to walk a few metres on it. Then the straight line is taken when it is quicker.
@@ -9287,7 +9541,7 @@ ${calcTrk(stamp)}</gpx>
           L0.forEach(l => Object.keys(l.by).forEach(k => { const kk = k === 'air' ? 'foot' : k; by[kk] = (by[kk] || 0) + l.by[k]; }));   // straight across is on foot too
           const hasAir = L0.some(l => l.segs.some(sg => sg.m === 'air' && sg.d > 5)), airD = L0.reduce((a, l) => a + (l.by.air || 0), 0);
           const parts = ['car', 'bike', 'foot'].filter(k => by[k] > 0).map(k => `<span class="rt-calc-p"><span class="rt-calc-k k-${k}"></span>${esc(T({ car: 'by car', bike: 'by bike', foot: 'on foot' }[k]))} ${esc(fmtDist(by[k]))}</span>`).join(' · ')
-            + (hasAir ? ` · <span class="rt-calc-p"><span class="rt-calc-k k-air"></span>${esc(T('of it {d} straight across', { d: fmtDist(airD) }))}</span>` : '');
+            + (hasAir ? ` · <span class="rt-calc-p"><span class="rt-calc-k k-air"></span>${esc(T('of it {d} through the terrain', { d: fmtDist(airD) }))}</span>` : '');
           html = `<div class="rt-calc-row">${icon(MODE_ICON[routeCalc.mode] || 'route', 15)}<b>${esc(T(routeCalc.accepted ? 'Calculated route' : 'Calculated route – shown on the map'))}</b>${routeCalc.accepted ? `<span class="rt-ok">${icon('check', 13)}${esc(T('Accepted'))}</span>` : ''}</div>
             <div class="rt-calc-sum">${esc(fmtDist(D))} · ${esc(T('about {t}', { t: fmtDur(Tt) }))}<br><span class="rt-desc">${parts}${L0.some(l => l.park) ? ` · <span class="rt-calc-p"><span class="gcct-park rt-calc-pk">${routeCalc.mode === 'bike' ? icon('bike', 11) : '<b>P</b>'}</span>${esc(T(routeCalc.mode === 'bike' ? 'where the bike is left' : 'where the car is left'))}</span>` : ''}${L0.some(l => l.bpark) ? ` · <span class="rt-calc-p"><span class="gcct-park rt-calc-pk">${icon('bike', 11)}</span>${esc(T('where the bike is left'))}</span>` : ''}</span></div>
             ${routeCalc.unchecked ? `<p class="hint rt-calc-err">${esc(T('The roads could not be checked (the road service did not answer), so the car may be shown on tracks and trails. Discard and try again in a minute.'))}</p>` : ''}
@@ -9296,7 +9550,8 @@ ${calcTrk(stamp)}</gpx>
             <div class="btns">${routeCalc.accepted ? '' : `<button class="primary" data-c="accept">${esc(T('Accept'))}</button>`}<button data-c="discard">${esc(T(routeCalc.accepted ? 'Discard the calculated route' : 'Discard'))}</button></div>`;
         } else {
           html = `<div class="rt-calc-row"><select class="rt-mode" title="${esc(T('How you travel between the geocaches'))}">${['car', 'carbike', 'bike', 'foot'].map(m => `<option value="${m}"${m === routeMode ? ' selected' : ''}>${esc(T(MODE_NAME[m]))}</option>`).join('')}</select><button data-c="go">${icon('route', 15)}<span>${esc(T('Calculate route'))}</span></button></div>
-            <label class="rt-calc-opt">${esc(T('Straight across the terrain up to'))} <select class="rt-across">${ACROSS_CHOICES.map(v => `<option value="${v}"${v === acrossMax ? ' selected' : ''}>${v ? fmtDist(v) : esc(T('never'))}</option>`).join('')}</select></label>
+            <label class="rt-calc-opt">${esc(T('Pace on foot'))} <select class="rt-pace">${PACES.map((v, k) => `<option value="${v}"${v === routePace ? ' selected' : ''}>${esc(T(['High', 'Middle', 'Low'][k]))}</option>`).join('')}</select></label>
+            <label class="rt-calc-opt">${esc(T('Best way through the terrain up to'))} <select class="rt-across">${ACROSS_CHOICES.map(v => `<option value="${v}"${v === acrossMax ? ' selected' : ''}>${v ? fmtDist(v) : esc(T('never'))}</option>`).join('')}</select></label>
             <label class="rt-calc-opt rt-alpha">${esc(T('See-through'))} <input type="range" min="0" max="90" step="5" value="${routeAlpha}"> <span>${routeAlpha} %</span></label>
             <label class="rt-calc-opt"><input type="checkbox" class="rt-opt"${routeOptimize ? ' checked' : ''}> ${esc(T('Suggest a shorter order of the stops'))}</label>
             <p class="hint">${esc(T(routeMode === 'carbike' ? 'By car as far as the car may go, then by bike as far as a bike may go, the rest on foot – and back by bike to the car. From OpenStreetMap.' : routeMode === 'foot' ? 'Along roads and paths, and in a straight line from the nearest point on the path to each geocache. From OpenStreetMap.' : (routeMode === 'bike' ? 'By bike from the start as far as a bike may go towards each geocache – not on paths, steps or ski trails – then on foot, the last bit in a straight line, and back to the bike. From OpenStreetMap.' : 'By car from the start as far as the car may go towards each geocache – closed roads, gates, tracks and ski trails stop it – then on foot, the last bit in a straight line, and back to the car. From OpenStreetMap.')))}</p>
@@ -9308,6 +9563,8 @@ ${calcTrk(stamp)}</gpx>
         if (al) al.oninput = () => { setRouteAlpha(+al.value); const sp = box.querySelector('.rt-alpha span'); if (sp) sp.textContent = routeAlpha + ' %'; };
         const acr = box.querySelector('.rt-across');
         if (acr) acr.onchange = () => { acrossMax = +acr.value; try { localStorage.setItem('gcct.routeAcross', String(acrossMax)); } catch (e) { /* ignore */ } };
+        const pc = box.querySelector('.rt-pace');
+        if (pc) pc.onchange = () => { routePace = +pc.value; try { localStorage.setItem('gcct.routePace', String(routePace)); } catch (e) { /* ignore */ } };
         const opt = box.querySelector('.rt-opt');
         if (opt) opt.onchange = () => { routeOptimize = opt.checked; try { localStorage.setItem('gcct.routeOptimize', routeOptimize ? '1' : '0'); } catch (e) { /* ignore */ } };
         const sel = box.querySelector('.rt-mode');
@@ -9371,10 +9628,15 @@ ${calcTrk(stamp)}</gpx>
               throw new Error(T('stop {n} ({name}) cannot be reached without crossing water', { n: k + 1, name: stopName(stops[i + 1]) }));
             }
           }
+          // the straight bits through the terrain, and the times on foot by the slope
+          const tT = Date.now();
+          await terrainLegs(legs, (i, n) => { if (tok === calcToken) { calcBusy = { msg: T('Finding the way through the terrain … {i} of {n}', { i, n }) }; drawCalc(); } });
+          routeDebug.push({ terrainMs: Date.now() - tT });
+          if (tok !== calcToken) return;
           const ms = k => { const x = routeDebug.find(e => e[k] != null); return x ? x[k] : null; }, op = routeDebug.find(e => e.overpass);
           const sec = v => (v == null ? '–' : (v / 1000).toFixed(1) + ' s');
           const vh = routeDebug.filter(e => e.valhallaMs != null).map(e => e.valhallaMs);
-          const timing = `${T('Order')} ${sec(ms('orderMs'))} · ${T('drives')} ${sec(ms('drivesMs'))}${vh.length ? ` (${T('road check')} ${sec(vh.reduce((x, y) => x + y, 0))})` : ''} · ${T('walks')} ${sec(ms('walksAfterMs'))}`;
+          const timing = `${T('Order')} ${sec(ms('orderMs'))} · ${T('drives')} ${sec(ms('drivesMs'))}${vh.length ? ` (${T('road check')} ${sec(vh.reduce((x, y) => x + y, 0))})` : ''} · ${T('walks')} ${sec(ms('walksAfterMs'))} · ${T('terrain')} ${sec(ms('terrainMs'))}`;
           routeCalc = { id: Date.now().toString(36), sig, mode, legs, accepted: false, unchecked: mode !== 'foot' && !!calcLegs.unchecked, timing };
           saveCalc(); calcBusy = null;
           drawRoute();
@@ -9703,7 +9965,7 @@ ${calcTrk(stamp)}</gpx>
             <td class="r">${i ? esc(fmtDist(tot) + (cOn ? ' · ' + fmtDur(totT) : '')) : ''}</td></tr>`;
         }).join('');
         const modeTxt = cOn ? T(MODE_NAME[routeCalc.mode] || 'Calculated route') : T('Straight-line distances; the way there is always longer.');
-        const legend = cOn ? `<p class="sm lg">${[['car', 'by car'], ['bike', 'by bike'], ['foot', 'on foot'], ['air', 'straight across the terrain']].filter(([m]) => legs.some(l => l.segs.some(sg => sg.m === m)))
+        const legend = cOn ? `<p class="sm lg">${[['car', 'by car'], ['bike', 'by bike'], ['foot', 'on foot'], ['air', 'through the terrain']].filter(([m]) => legs.some(l => l.segs.some(sg => sg.m === m)))
           .map(([m, t]) => `<span><i style="border-top:4px ${m === 'air' ? 'dashed' : 'solid'} ${CALC_STYLE[m].color}"></i>${esc(T(t))}</span>`).join('')}</p>` : '';
         title = title || T('Route') + ' ' + gpxStamp().slice(0, 10);
         return printHead(title, PRINT_CSS(S) + `
