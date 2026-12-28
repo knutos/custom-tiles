@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Geocaching Map – Custom Tile Layers
 // @namespace    https://geocaching.com/userscripts/custom-tiles
-// @version      1.56.156
+// @version      1.56.157
 // @description:no  Egne kartlag (XYZ/TMS/WMS/WMTS), stedssøk, koordinater, måling og 161 m-sirkler på geocaching.com-kartene
 // @description  Any XYZ/TMS/WMS/WMTS layer on the geocaching.com maps (/map and /play/map), with a layer editor (URL auto-detect, capabilities browser, live preview, import/export) plus place/address search, coordinate, measuring and 161 m tools
 // @match        https://www.geocaching.com/map/*
@@ -9565,8 +9565,8 @@ ${calcTrk(stamp)}</gpx>
             <div class="btns">${routeCalc.accepted ? '' : `<button class="primary" data-c="accept">${esc(T('Accept'))}</button>`}<button data-c="discard">${esc(T(routeCalc.accepted ? 'Discard the calculated route' : 'Discard'))}</button></div>`;
         } else {
           html = `<div class="rt-calc-row"><select class="rt-mode" title="${esc(T('How you travel between the geocaches'))}">${['car', 'carbike', 'bike', 'foot'].map(m => `<option value="${m}"${m === routeMode ? ' selected' : ''}>${esc(T(MODE_NAME[m]))}</option>`).join('')}</select><button data-c="go">${icon('route', 15)}<span>${esc(T('Calculate route'))}</span></button></div>
-            <label class="rt-calc-opt">${esc(T('Pace on foot'))} <select class="rt-pace">${PACES.map((v, k) => `<option value="${v}"${v === routePace ? ' selected' : ''}>${esc(T(['High', 'Middle', 'Low'][k]))}</option>`).join('')}</select></label>
-            <label class="rt-calc-opt">${esc(T('Best way through the terrain up to'))} <select class="rt-across">${ACROSS_CHOICES.map(v => `<option value="${v}"${v === acrossMax ? ' selected' : ''}>${v ? fmtDist(v) : esc(T('never'))}</option>`).join('')}</select></label>
+            ${routeMode === 'foot' ? `<label class="rt-calc-opt">${esc(T('Pace on foot'))} <select class="rt-pace">${PACES.map((v, k) => `<option value="${v}"${v === routePace ? ' selected' : ''}>${esc(T(['High', 'Middle', 'Low'][k]))}</option>`).join('')}</select></label>
+            <label class="rt-calc-opt">${esc(T('Best way through the terrain up to'))} <select class="rt-across">${ACROSS_CHOICES.map(v => `<option value="${v}"${v === acrossMax ? ' selected' : ''}>${v ? fmtDist(v) : esc(T('never'))}</option>`).join('')}</select></label>` : ''}
             <label class="rt-calc-opt rt-alpha">${esc(T('See-through'))} <input type="range" min="0" max="90" step="5" value="${routeAlpha}"> <span>${routeAlpha} %</span></label>
             <label class="rt-calc-opt"><input type="checkbox" class="rt-opt"${routeOptimize ? ' checked' : ''}> ${esc(T('Suggest a shorter order of the stops'))}</label>
             <p class="hint">${esc(T(routeMode === 'carbike' ? 'By car as far as the car may go, then by bike as far as a bike may go, the rest on foot – and back by bike to the car. From OpenStreetMap.' : routeMode === 'foot' ? 'Along roads and paths, and in a straight line from the nearest point on the path to each geocache. From OpenStreetMap.' : (routeMode === 'bike' ? 'By bike from the start as far as a bike may go towards each geocache – not on paths, steps or ski trails – then on foot, the last bit in a straight line, and back to the bike. From OpenStreetMap.' : 'By car from the start as far as the car may go towards each geocache – closed roads, gates, tracks and ski trails stop it – then on foot, the last bit in a straight line, and back to the car. From OpenStreetMap.')))}</p>
