@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Geocaching Map – Custom Tile Layers
 // @namespace    https://geocaching.com/userscripts/custom-tiles
-// @version      1.56.157
+// @version      1.56.161
 // @description:no  Egne kartlag (XYZ/TMS/WMS/WMTS), stedssøk, koordinater, måling og 161 m-sirkler på geocaching.com-kartene
 // @description  Any XYZ/TMS/WMS/WMTS layer on the geocaching.com maps (/map and /play/map), with a layer editor (URL auto-detect, capabilities browser, live preview, import/export) plus place/address search, coordinate, measuring and 161 m tools
 // @match        https://www.geocaching.com/map/*
@@ -408,6 +408,10 @@
     "Name of the list": "Navn på listen",
     "Title of the printout": "Tittel på utskriften",
     "Title": "Tittel",
+    "Not answering: {list}": "Svarer ikke: {list}",
+    "Kartverket's place names (OpenStreetMap is used instead)": "Kartverkets stedsnavnsøk (OpenStreetMap brukes i stedet)",
+    "Kartverket's addresses (OpenStreetMap is used instead)": "Kartverkets adressesøk (OpenStreetMap brukes i stedet)",
+    "Photon (places abroad)": "Photon (steder i utlandet)",
     "Kartverket's elevation model did not answer, so some bits off the path are straight lines and the times leave out the slope there. Discard and try again in a minute.": "Kartverkets høydemodell svarte ikke, så noen strekninger utenfor sti er rette linjer, og tidene der tar ikke med brattheten. Forkast og prøv igjen om et minutt.",
     "Finding the way through the terrain … {i} of {n}": "Finner veien gjennom terrenget … {i} av {n}",
     "terrain": "terreng",
@@ -4577,7 +4581,12 @@
       .gcct-results em.tag-home{background:#fff8c5;color:#7d4e00}
       .gcct-results em.tag-abroad{background:#fbefff;color:#6639ba}
       .gcct-results em.tag-gc{background:#fff1e5;color:#953800}
-      .gcct-results .gm.err{color:#a40e26}
+      .gcct-results .gm.err{color:#d1242f;font-weight:600}
+      /* Find a place: the list takes the room left, so the note below it stays in sight */
+      .gcct-dlg .bd:has(> .gcct-results){display:flex;flex-direction:column}
+      .gcct-dlg .bd:has(> .gcct-results) > *{flex:none}
+      .gcct-dlg .bd > .gcct-results{flex:1 1 auto;min-height:80px;max-height:none}
+      .gcct-search-err{flex:none;color:#d1242f;font-weight:600;font-size:13px;margin:8px 2px 0;line-height:1.35}
       .gcct-crosshair, .gcct-crosshair .leaflet-interactive{cursor:crosshair!important}
       .gcct-stage{display:flex!important;align-items:center;justify-content:center;border-radius:50%;background:#336699;color:#fff;
         border:2px solid #fff;box-shadow:0 1px 3px rgba(0,0,0,.45);box-sizing:border-box;cursor:pointer;transition:transform .12s}
@@ -6950,8 +6959,19 @@
       return r.json();
     }
     const zoomForType = t => /fylke/i.test(t) ? 9 : /kommune/i.test(t) ? 11 : /^by$|tettsted|bygd|grend/i.test(t) ? 13 : 15;
+    // Kartverket's search not answering (down, or slower than 5 s): place names and addresses in Norway from
+    // Photon (OpenStreetMap) instead, marked so.
+    const gnTimeout = signal => { const c = new AbortController(), t = setTimeout(() => c.abort(), 5000); if (signal) signal.addEventListener('abort', () => c.abort()); return { signal: c.signal, done: () => clearTimeout(t) }; };
+    // (each of Kartverket's two searches on its own: after a failure, straight to the stand-in for a minute)
+    let gnPlaceDown = 0, gnAddrDown = 0;
     async function searchNorwayPlaces(q, signal) {
-      const j = await getJSON(`${GN}/stedsnavn/v1/sted?sok=${encodeURIComponent(q)}&fuzzy=true&utkoordsys=4258&treffPerSide=7&side=1`, signal);
+      const standIn = async () => Object.assign(await searchPhoton(q, signal, 'place'), { standIn: T("Kartverket's place names (OpenStreetMap is used instead)") });
+      if (Date.now() < gnPlaceDown) return standIn();
+      let j;
+      const to = gnTimeout(signal);
+      try { j = await getJSON(`${GN}/stedsnavn/v1/sted?sok=${encodeURIComponent(q)}&fuzzy=true&utkoordsys=4258&treffPerSide=7&side=1`, to.signal); }
+      catch (e) { if (signal && signal.aborted) throw e; gnPlaceDown = Date.now() + 60000; return standIn(); }
+      finally { to.done(); }
       return (j.navn || []).map(n => {
         const p = n.representasjonspunkt || {}, type = n.navneobjekttype || '';
         const where = [(n.kommuner || []).map(k => k.kommunenavn).join(', '), (n.fylker || []).map(f => f.fylkesnavn).join(', ')]
@@ -6961,7 +6981,13 @@
       }).filter(r => isFinite(r.lat) && isFinite(r.lng));
     }
     async function searchNorwayAddresses(q, signal) {
-      const j = await getJSON(`${GN}/adresser/v1/sok?sok=${encodeURIComponent(q)}&fuzzy=true&utkoordsys=4258&treffPerSide=5`, signal);
+      const standIn = async () => Object.assign(await searchPhoton(q, signal, 'addr'), { standIn: T("Kartverket's addresses (OpenStreetMap is used instead)") });
+      if (Date.now() < gnAddrDown) return standIn();
+      let j;
+      const to = gnTimeout(signal);
+      try { j = await getJSON(`${GN}/adresser/v1/sok?sok=${encodeURIComponent(q)}&fuzzy=true&utkoordsys=4258&treffPerSide=5`, to.signal); }
+      catch (e) { if (signal && signal.aborted) throw e; gnAddrDown = Date.now() + 60000; return standIn(); }
+      finally { to.done(); }
       return (j.adresser || []).map(a => {
         const p = a.representasjonspunkt || {}, kommune = titleCase(a.kommunenavn), post = titleCase(a.poststed);
         return { kind: 'addr', name: a.adressetekst, sub: [[a.postnummer, post].filter(Boolean).join(' '), kommune !== post ? kommune : ''].filter(Boolean).join(' · '),
@@ -6970,20 +6996,23 @@
     }
     // Places abroad. Norway is left out here – Kartverket covers it better.
     const photonZoom = t => ({ country: 5, state: 7, county: 9, city: 12, district: 14, locality: 14, street: 16, house: 17 })[t] || 14;
-    async function searchAbroad(q, signal) {
+    const searchAbroad = (q, signal) => searchPhoton(q, signal, null);
+    // norway: null – places abroad; 'place' / 'addr' – place names or addresses in Norway (standing in)
+    async function searchPhoton(q, signal, norway) {
       const c = map.getCenter(), lang = LANG === 'no' ? 'default' : 'en';
-      const j = await getJSON(`https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=8&lang=${lang}`
+      const j = await getJSON(`https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=${norway ? 12 : 8}&lang=${lang}`
         + `&lat=${c.lat.toFixed(4)}&lon=${c.lng.toFixed(4)}`, signal);
       return (j.features || []).map(f => {
         const p = f.properties || {}, xy = (f.geometry && f.geometry.coordinates) || [];
-        if (String(p.countrycode || '').toUpperCase() === 'NO') return null;
+        if ((String(p.countrycode || '').toUpperCase() === 'NO') !== !!norway) return null;
+        if (norway && (norway === 'addr') !== !!p.housenumber) return null;
         const street = [p.street, p.housenumber].filter(Boolean).join(' ');
         const name = p.name || street || p.city || p.county || p.state || p.country;
         const sub = [name !== street ? street : '', [p.postcode, p.city !== name ? p.city : ''].filter(Boolean).join(' '),
           p.county !== name ? p.county : '', p.state !== name ? p.state : '', p.country !== name ? p.country : '']
           .filter(Boolean).filter((v, i, a) => a.indexOf(v) === i).join(', ');
         const e = Array.isArray(p.extent) && p.extent.length === 4 ? p.extent.map(Number) : null;   // [minLon, maxLat, maxLon, minLat]
-        return { kind: 'abroad', name, sub, lat: Number(xy[1]), lng: Number(xy[0]), zoom: photonZoom(p.type),
+        return { kind: norway ? (p.housenumber ? 'addr' : 'place') : 'abroad', name, sub: norway ? [sub, 'OpenStreetMap'].filter(Boolean).join(' · ') : sub, lat: Number(xy[1]), lng: Number(xy[0]), zoom: photonZoom(p.type),
           bounds: e ? [e[3], e[1], e[0], e[2]] : null };                                           // [south, north, west, east]
       }).filter(r => r && r.name && isFinite(r.lat) && isFinite(r.lng)).slice(0, 6);
     }
@@ -7034,7 +7063,7 @@
           ? T('Search for your address and pick it from the list. You can also right-click the map and choose “Set as home”.')
           : T('Places in Norway, addresses and places abroad appear as you type. A GC code finds the geocache. Use <b>↑</b> <b>↓</b> and <b>Enter</b> to pick one. Tip: press <b>/</b> on the map to open this box.')}</p>
         ${homeMode && home ? `<p class="hint homeline">${icon('home', 16)} <b>${esc(home.name)}</b> &nbsp;<button data-a="clearhome">${T('Remove home address')}</button></p>` : ''}
-        <div class="gcct-results"></div>`, { key: 'search' });
+        <div class="gcct-results"></div><div class="gcct-search-err" style="display:none"></div>`, { key: 'search' });
       const ch = d.querySelector('[data-a=clearhome]');
       if (ch) ch.onclick = () => {
         try { localStorage.removeItem('gcct.home'); } catch (e) { /* ignore */ }
@@ -7084,7 +7113,9 @@
         const text = q.value.trim();
         if (pending) html += `<div class="gm">${esc(T('Searching…'))}</div>`;
         else if (!items.length && text.length >= 2) html += `<div class="gm">${esc(T('Nothing found.'))}</div>`;
-        if (failed.length && !pending) html += `<div class="gm err">${esc(T('Some search services did not answer: {list}', { list: [...new Set(failed)].join(', ') }))}</div>`;
+        // below the list, outside it, so it is seen however long the list is
+        const ev = d.querySelector('.gcct-search-err');
+        if (ev) { ev.style.display = failed.length ? '' : 'none'; ev.textContent = failed.length ? T('Not answering: {list}', { list: [...new Set(failed)].join('; ') }) : ''; }
         out.innerHTML = html;
         out.querySelectorAll('.gr').forEach(el => {
           el.onclick = () => choose(items[+el.dataset.i]);
@@ -7120,8 +7151,8 @@
         if (!ll && !gc) SOURCES.forEach(([key, fn, minLen, label]) => {
           if (text.length < minLen) return;
           pending++;
-          fn(text, signal).then(list => { if (my === seq) res[key] = list; })
-            .catch(e => { if (my === seq && e.name !== 'AbortError') failed.push(label); })
+          fn(text, signal).then(list => { if (my === seq) { res[key] = list; if (list.standIn) failed.push(list.standIn); } })
+            .catch(e => { if (my === seq && e.name !== 'AbortError') failed.push(label === 'Photon' ? T('Photon (places abroad)') : label); })
             .finally(() => { if (my === seq) { pending--; draw(); } });
         });
         draw();
