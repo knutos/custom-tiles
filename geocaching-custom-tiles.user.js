@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Geocaching Map – Custom Tile Layers
 // @namespace    https://geocaching.com/userscripts/custom-tiles
-// @version      1.56.154
+// @version      1.56.156
 // @description:no  Egne kartlag (XYZ/TMS/WMS/WMTS), stedssøk, koordinater, måling og 161 m-sirkler på geocaching.com-kartene
 // @description  Any XYZ/TMS/WMS/WMTS layer on the geocaching.com maps (/map and /play/map), with a layer editor (URL auto-detect, capabilities browser, live preview, import/export) plus place/address search, coordinate, measuring and 161 m tools
 // @match        https://www.geocaching.com/map/*
@@ -408,6 +408,7 @@
     "Name of the list": "Navn på listen",
     "Title of the printout": "Tittel på utskriften",
     "Title": "Tittel",
+    "Kartverket's elevation model did not answer, so some bits off the path are straight lines and the times leave out the slope there. Discard and try again in a minute.": "Kartverkets høydemodell svarte ikke, så noen strekninger utenfor sti er rette linjer, og tidene der tar ikke med brattheten. Forkast og prøv igjen om et minutt.",
     "Finding the way through the terrain … {i} of {n}": "Finner veien gjennom terrenget … {i} av {n}",
     "terrain": "terreng",
     "Pace on foot": "Tempo til fots",
@@ -8071,7 +8072,8 @@ ${calcTrk(stamp)}</gpx>
       else if (v != null && ACROSS_CHOICES.includes(+v)) acrossMax = +v;
       localStorage.setItem('gcct.routeAcross2', '1');
     } catch (e) { /* ignore */ }
-    const acrossOk = (dd, viaPathM) => dd > 2 && dd <= acrossMax && viaPathM / 1.39 > dd / ACROSS;
+    // (a plain straight line – when the terrain model can't be had – no longer than 1 km)
+    const acrossOk = (dd, viaPathM) => dd > 2 && dd <= Math.min(acrossMax, 1000) && viaPathM / 1.39 > dd / ACROSS;
     // A straight line never goes across water – that would need a boat. Water is read from the map itself:
     // the even light blue of lakes and rivers in Kartverket's topographic map (Norway) or OpenStreetMap's map
     // (elsewhere), zoom 15. The tiles are read once and kept; if the browser will not let them be read, lines are
@@ -8195,11 +8197,20 @@ ${calcTrk(stamp)}</gpx>
       }
       return { W, H, z };
     }
+    let dtmBusy = 0;
+    const dtmWait = [];
     async function dtmGrid(s, w, n, e, cols, rows) {
       const u = `https://wcs.geonorge.no/skwms1/wcs.hoyde-dtm-nhm-25833?service=WCS&version=1.0.0&request=GetCoverage&coverage=nhm_dtm_topo_25833&crs=EPSG:4326&response_crs=EPSG:4326&bbox=${w.toFixed(6)},${s.toFixed(6)},${e.toFixed(6)},${n.toFixed(6)}&width=${cols}&height=${rows}&format=GeoTIFF`;
-      const r = await fetch(u);
-      if (!r.ok) throw new Error('dtm ' + r.status);
-      const g = readTiff(await r.arrayBuffer());
+      // Two at a time, and once more after a pause if it fails: a busy service answers too many at once with an
+      // error the browser only reports as "Failed to fetch".
+      const get = async () => { const r = await fetch(u); if (!r.ok) throw new Error('dtm ' + r.status); return r.arrayBuffer(); };
+      await new Promise(res => (dtmBusy < 2 ? res() : dtmWait.push(res)));
+      dtmBusy++;
+      let buf;
+      try {
+        try { buf = await get(); } catch (e) { await new Promise(r2 => setTimeout(r2, 1500)); buf = await get(); }
+      } finally { dtmBusy--; const nx = dtmWait.shift(); if (nx) nx(); }
+      const g = readTiff(buf);
       if (g.W !== cols || g.H !== rows) throw new Error('dtm size');
       return g.z;
     }
@@ -8226,10 +8237,12 @@ ${calcTrk(stamp)}</gpx>
     // farmland (as the straight line); a steep side slope costs extra (4 % a degree over 15°). The way may be
     // at most 2.5 times the straight line. Null when it can't be worked out – the straight line is kept then.
     const terrainMemo = new Map();
+    let terrainFailed = false;                       // the terrain model did not answer during this calculation
     function terrainWay(a, b) {
       const k = p => `${(+p.lat).toFixed(6)},${(+p.lng).toFixed(6)}`, ka = k(a), kb = k(b), lo = ka < kb ? a : b, hi = ka < kb ? b : a, key = (ka < kb ? ka + '|' + kb : kb + '|' + ka) + '|' + waterOff;
       let job = terrainMemo.get(key);
-      if (!job) { job = terrainWay1(lo, hi).catch(err => { routeDebug.push({ terrainErr: String(err && err.message || err) }); return null; }); terrainMemo.set(key, job); }
+      // (a failure – the service not answering – is not kept: the next calculation tries again)
+      if (!job) { job = terrainWay1(lo, hi).catch(err => { routeDebug.push({ terrainErr: String(err && err.message || err) }); terrainMemo.delete(key); terrainFailed = true; return null; }); terrainMemo.set(key, job); }
       return job.then(w => (!w ? null : k(a) === (ka < kb ? ka : kb) ? w : Object.assign({}, w, { pts: w.pts.slice().reverse(), z: w.z.slice().reverse() })));
     }
     async function terrainWay1(a, b) {
@@ -8557,6 +8570,7 @@ ${calcTrk(stamp)}</gpx>
     }
     async function calcLegs(stops, mode, progress) {
       walkMemo.clear();                                    // the settings (how far straight across, water) may have changed
+      terrainFailed = false;
       if (mode === 'carbike') {
         const keep0 = routeDebug.filter(x => x.orderMs != null).slice(-1);
         routeDebug.length = 0; routeDebug.push(...keep0);
@@ -9544,6 +9558,7 @@ ${calcTrk(stamp)}</gpx>
             + (hasAir ? ` · <span class="rt-calc-p"><span class="rt-calc-k k-air"></span>${esc(T('of it {d} through the terrain', { d: fmtDist(airD) }))}</span>` : '');
           html = `<div class="rt-calc-row">${icon(MODE_ICON[routeCalc.mode] || 'route', 15)}<b>${esc(T(routeCalc.accepted ? 'Calculated route' : 'Calculated route – shown on the map'))}</b>${routeCalc.accepted ? `<span class="rt-ok">${icon('check', 13)}${esc(T('Accepted'))}</span>` : ''}</div>
             <div class="rt-calc-sum">${esc(fmtDist(D))} · ${esc(T('about {t}', { t: fmtDur(Tt) }))}<br><span class="rt-desc">${parts}${L0.some(l => l.park) ? ` · <span class="rt-calc-p"><span class="gcct-park rt-calc-pk">${routeCalc.mode === 'bike' ? icon('bike', 11) : '<b>P</b>'}</span>${esc(T(routeCalc.mode === 'bike' ? 'where the bike is left' : 'where the car is left'))}</span>` : ''}${L0.some(l => l.bpark) ? ` · <span class="rt-calc-p"><span class="gcct-park rt-calc-pk">${icon('bike', 11)}</span>${esc(T('where the bike is left'))}</span>` : ''}</span></div>
+            ${routeCalc.noTerrain ? `<p class="hint rt-calc-err">${esc(T("Kartverket's elevation model did not answer, so some bits off the path are straight lines and the times leave out the slope there. Discard and try again in a minute."))}</p>` : ''}
             ${routeCalc.unchecked ? `<p class="hint rt-calc-err">${esc(T('The roads could not be checked (the road service did not answer), so the car may be shown on tracks and trails. Discard and try again in a minute.'))}</p>` : ''}
             ${routeCalc.accepted ? '' : `<p class="hint">${esc(T('Accept it to measure the legs and the total along it.'))}</p>`}
             <label class="rt-calc-opt rt-alpha">${esc(T('See-through'))} <input type="range" min="0" max="90" step="5" value="${routeAlpha}"> <span>${routeAlpha} %</span></label>
@@ -9637,7 +9652,7 @@ ${calcTrk(stamp)}</gpx>
           const sec = v => (v == null ? '–' : (v / 1000).toFixed(1) + ' s');
           const vh = routeDebug.filter(e => e.valhallaMs != null).map(e => e.valhallaMs);
           const timing = `${T('Order')} ${sec(ms('orderMs'))} · ${T('drives')} ${sec(ms('drivesMs'))}${vh.length ? ` (${T('road check')} ${sec(vh.reduce((x, y) => x + y, 0))})` : ''} · ${T('walks')} ${sec(ms('walksAfterMs'))} · ${T('terrain')} ${sec(ms('terrainMs'))}`;
-          routeCalc = { id: Date.now().toString(36), sig, mode, legs, accepted: false, unchecked: mode !== 'foot' && !!calcLegs.unchecked, timing };
+          routeCalc = { id: Date.now().toString(36), sig, mode, legs, accepted: false, unchecked: mode !== 'foot' && !!calcLegs.unchecked, noTerrain: terrainFailed, timing };
           saveCalc(); calcBusy = null;
           drawRoute();
           if (routeOpen() && pvOn()) preview(true, false);
